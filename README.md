@@ -97,13 +97,14 @@ auth:
   timeout: 120                               # Maximum amount of time of a single auth/tokenize request in seconds.
 
 proxy:
-  file: "proxies.txt"                        # Proxy text file that has one proxy per line; most proxy formats are accepted and auto-parsed at runtime.
+  file: "proxies.txt"                        # Static proxies, one per line; most proxy formats are accepted and auto-parsed at runtime.
   rate_limit_cooldown: 3600                  # Amount of time in seconds for a proxy to be marked dead once it has hit a rate limit.
   max_failures: 3                            # Max amount of failures before going into cooldown mode.
   flush_interval: 30                         # Interval time for when proxy stats should be written to disk.
   stats_file: "proxy_stats.json"             # File path of where the proxies should be written.
   rotate_every_uses: 1                       # Number of uses before a proxy should be rotated.
-  max_uses: 0                                # Maximum uses of a proxy; leave 0 to disable.            
+  max_uses: 0                                # Maximum uses of a proxy; leave 0 to disable.
+  rotating: []                               # Rotating proxy gateways with sticky sessions, see "Rotating Proxies" below.
 
 extensions:
   ws_port: 9091                              # First WebSocket port; each browser receives the next port.
@@ -144,7 +145,8 @@ LORK_CACHE_DIR=/tmp/lork-asset-cache
 
 ## Proxy Formats
 
-All of these are supported in `proxies.txt`:
+`proxies.txt` is for **static proxies**: every line is one fixed exit IP. All of
+these formats are supported:
 
 ```
 ip:port
@@ -164,6 +166,114 @@ through an internal per-browser relay, so **authenticated SOCKS5 proxies work**
 with no scheme is treated as HTTP; use the `socks5://` / `socks5h://` prefix for
 SOCKS. Aggregate relay traffic is reported under the `relay` key of
 `GET /api/v1/proxy-stats`.
+
+Rotating proxies (one gateway address in front of many IPs) do **not** go in
+`proxies.txt`. They are configured in `config.yaml`, see below.
+
+## Rotating Proxies
+
+A rotating proxy (Bright Data, Oxylabs, Decodo/Smartproxy, IPRoyal and similar
+residential or ISP providers) gives you a single gateway address, for example
+`gate.provider.com:7000`, in front of a large pool of exit IPs. Which IP you get
+is decided by a **session id** inside your username or password: every
+connection that sends the same session id leaves through the same IP.
+
+### Why Lork needs sticky sessions
+
+A login goes through two steps: Chrome solves Imperva's challenge and gets a
+cookie, then Lork logs in to PTC over HTTP with that cookie. Imperva ties the
+cookie to the IP that earned it, so **both steps must use the same IP**. Without a
+session id, a rotating gateway hands every connection a different IP and the
+login fails, however good the proxy is.
+
+Lork solves this by creating a fresh session id for every login and using it for
+both steps. You only tell Lork where the session id goes, using `{session}`.
+
+### Configuration
+
+Rotating proxies go under `proxy.rotating` in `config.yaml`:
+
+```yaml
+proxy:
+  file: "proxies.txt"        # optional when you only use rotating proxies
+  rotating:
+    - host: "gate.provider.com"
+      port: 7000
+      username: "customer-USER-zone-ZONE-session-{session}"
+      password: "PASSWORD"
+
+    - host: "geo.provider.com"
+      port: 12321
+      scheme: "socks5"
+      username: "USER"
+      password: "PASSWORD_session-{session}_lifetime-10m"
+      weight: 5
+```
+
+| Field | Required | Description |
+|-------|----------|-------------|
+| `host` | yes | Gateway hostname or IP. |
+| `port` | yes | Gateway port. |
+| `username` | yes | Your proxy username. Put `{session}` where the provider expects the session id. |
+| `password` | no | Your proxy password. `{session}` may go here instead (some providers, like IPRoyal, use the password). |
+| `scheme` | no | `http` (default), `https`, `socks5` or `socks5h`. |
+| `weight` | no | How many logins in a row this gateway gets each time it's its turn. Default `1`. |
+
+`{session}` must appear in the username or the password; if it's missing, Lork
+refuses to start and tells you which entry is wrong.
+
+### Provider examples
+
+Copy the format from your provider's dashboard and replace their example session
+id with `{session}`. Typical formats:
+
+| Provider | Where the session goes |
+|----------|------------------------|
+| Bright Data | `username: "brd-customer-ID-zone-ZONE-session-{session}"` |
+| Oxylabs | `username: "customer-USER-sessid-{session}-sesstime-10"` |
+| Decodo (Smartproxy) | `username: "user-USER-session-{session}-sessionduration-10"` |
+| IPRoyal | `password: "PASSWORD_session-{session}_lifetime-10m"` |
+
+Check your provider's documentation for the exact syntax; the only thing Lork
+needs is `{session}` in the place of the session id.
+
+### How it behaves
+
+- **Every login gets its own session.** Lork fills `{session}` with a random
+  8-character id (like `3f9a01c2`). Chrome and the HTTP login both use it, so they
+  share one IP. The next login gets a new id and usually a new IP.
+- **Set a long enough session lifetime.** The provider must keep the same IP for
+  the whole login. Use a sticky lifetime longer than `auth.timeout` (120 seconds
+  by default); 5 to 10 minutes is a safe choice.
+- **Several logins can use one gateway at the same time**, each with its own
+  session.
+- **Blocked IPs are replaced automatically.** If Imperva blocks a session, the
+  next login simply gets a new one. Only after 3 blocked sessions in a row is
+  the gateway paused for `rate_limit_cooldown`. A successful login resets the
+  count.
+- **Session ids are never shown** in logs, health or proxy stats; the gateway
+  appears as `host:port`.
+
+### Mixing rotating and static proxies
+
+You can use both. Lork takes turns over all of them, rotating gateways first. A
+static proxy gets `rotate_every_uses` logins per turn; a rotating gateway gets
+`weight` times that. Since one gateway stands for many IPs, give it a higher
+`weight` (for example `5`) to send it a bigger share of the logins.
+
+If you only use rotating proxies, you don't need a `proxies.txt` at all.
+
+### Checking your setup
+
+At startup Lork logs how many proxies it loaded, for example:
+
+```
+INFO   ProxyParser       | Loaded 250 static and 1 rotating proxies
+```
+
+If a rotating proxy ended up in `proxies.txt` by mistake (a line containing
+`{session}`), Lork skips that line and logs a warning telling you to move it to
+`proxy.rotating`.
 
 ## API Endpoints
 

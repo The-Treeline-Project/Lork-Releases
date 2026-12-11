@@ -13,3 +13,7 @@
 # socks5h://user:pass@host:port
 #
 # LOCAL   -> use the machine's own IP (no proxy)
+#
+# This file is for static proxies only (one fixed IP per line). Rotating
+# proxies with a session in the username (Bright Data, Oxylabs, Decodo,
+# IPRoyal, ...) go under proxy.rotating in config.yaml, see README.md.
